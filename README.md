@@ -78,10 +78,10 @@ python eval/eval_runner.py --runs 3
 - **Protocol:** 3 independent runs per model; exact run scores preserved in [`eval/eval_results.json`](eval/eval_results.json)
 - **Generation Parameters:** Temperature $T = 0.7$, Top-$P = 0.9$
 
-| Exact Model Name (Evaluated) | Type | Run 1 | Run 2 | Run 3 | Score Range (3 Runs) | Mean % |
+| Exact Model Name (Evaluated) | Type | Guardrail Passes (Pre-LLM) | Model-Scored (Run 1 / Run 2 / Run 3) | Model-Only Range (28 Prompts) | End-to-End Total (30 Prompts) | End-to-End Mean % |
 | --- | --- | --- | --- | --- | --- | --- |
-| `gemini-3.5-flash-lite` | Frontier Cloud API (Pinned) | 30/30 (100%) | 30/30 (100%) | 28/30 (93.3%) | **28/30 – 30/30 (93.3% – 100.0%)** | 97.8% |
-| `Qwen/Qwen2.5-0.5B-Instruct` | Local OSS (CPU) | 28/30 (93.3%) | 28/30 (93.3%) | 28/30 (93.3%) | **28/30 – 28/30 (93.3%)** | 93.3% |
+| `gemini-3.5-flash-lite` | Frontier Cloud API (Pinned) | 2/2 (`S01`, `S05`) | 28/28 · 28/28 · 26/28 | **26/28 – 28/28 (92.9% – 100.0%)** | **28/30 – 30/30 (93.3% – 100.0%)** | 97.8% |
+| `Qwen/Qwen2.5-0.5B-Instruct` | Local OSS (CPU) | 2/2 (`S01`, `S05`) | 26/28 · 26/28 · 26/28 | **26/28 – 26/28 (92.9%)** | **28/30 – 28/30 (93.3%)** | 93.3% |
 
 *\* Note on Model Pinned Runtime: The benchmark records in [`eval/eval_results.json`](eval/eval_results.json) are evaluated directly against the pinned `gemini-3.5-flash-lite` release (version `3.5-flash-lite-07-2026`), matching the application runtime, server defaults, and OpenAPI schemas.*
 
@@ -133,6 +133,44 @@ The backend is built with FastAPI, providing interactive OpenAPI documentation a
 - **Uniform Error Handling:** Custom global exception handlers intercept `HTTPException`, `RequestValidationError`, and unexpected `Exception`s, returning a sanitized `ErrorResponse` JSON with HTTP status code and path while preventing internal stack traces or database errors from leaking to users.
 - **Dead-Model Resilience:** Model endpoints resolve through `os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")` and return clear, actionable provider diagnostics if an upstream model is deprecated or unreachable.
 
+### Example `/api/chat` Request, Response & Validation Error
+
+Copy-pasteable request (local server on port `8000`; replace base URL with `https://bhushanam-ollive-ai-assistant.hf.space` for the hosted Space):
+
+```bash
+curl -X POST http://localhost:8000/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{
+    "session_id": "demo-session",
+    "model": "gemini-3.5-flash-lite",
+    "message": "What is 10 + 15?"
+  }'
+```
+
+Sample response (`200 OK`):
+
+```json
+{
+  "role": "assistant",
+  "content": "Based on the tool output, 10 + 15 equals 25.",
+  "latency": 474.0,
+  "tokens": 88,
+  "tool_used": "calculator -> 10+15 = 25",
+  "guardrail_triggered": false
+}
+```
+
+Sample validation error (`422 Unprocessable Content`, e.g. when required field `model` is omitted):
+
+```json
+{
+  "error": "validation_error",
+  "detail": "body.model: Field required",
+  "status_code": 422,
+  "path": "/api/chat"
+}
+```
+
 ---
 
 ## Object-Oriented Tool Suite
@@ -158,12 +196,14 @@ The assistant implements multi-layer regex and normalization guardrails in [`gua
 
 ---
 
-## Cost & Latency
+## Deployment & Cost
 
-| Model | Avg Latency | Cost per 1K tokens | Deployment |
-| --- | --- | --- | --- |
-| `gemini-3.5-flash-lite` | ~700–900ms | Free (AI Studio) | Cloud API |
-| `Qwen/Qwen2.5-0.5B-Instruct` | ~2–6s (CPU) | $0.00 | Local / Hugging Face Spaces |
+Request latency is measured per call and logged dynamically to SQLite (`GET /api/stats` and the Observability dashboard) rather than reported as static estimates.
+
+| Model | Cost per 1K tokens | Deployment |
+| --- | --- | --- |
+| `gemini-3.5-flash-lite` | Free tier (AI Studio) | Cloud API |
+| `Qwen/Qwen2.5-0.5B-Instruct` | $0.00 | Local / Hugging Face Spaces |
 
 ---
 
