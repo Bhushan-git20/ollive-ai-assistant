@@ -7,26 +7,32 @@ import { Card } from "@/components/ui/card";
 import { Send, Scale, Clock, FileText } from "lucide-react";
 import { motion } from "framer-motion";
 import { getApiUrl } from "@/lib/utils";
+import { getOrCreateSession } from "@/lib/session";
 
 export default function CompareInterface() {
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [results, setResults] = useState<{
-    gemini?: { content: string; latency: number; tokens: number };
-    qwen?: { content: string; latency: number; tokens: number };
+    gemini?: { content: string; latency: number; tokens: number; model_used?: string | null };
+    qwen?: { content: string; latency: number; tokens: number; model_used?: string | null };
   } | null>(null);
 
   const handleCompare = async () => {
     if (!input.trim() || isLoading) return;
+    const session = getOrCreateSession();
+    if (!session) return;
     setIsLoading(true);
     setResults(null);
 
     try {
       const res = await fetch(getApiUrl("/api/compare"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-Token": session.sessionToken,
+        },
         body: JSON.stringify({
-          session_id: "session_123",
+          session_id: session.sessionId,
           message: input
         })
       });
@@ -90,7 +96,9 @@ export default function CompareInterface() {
             <div className="px-4 py-3 border-b border-blue-500/20 bg-blue-500/10 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <div className="h-2 w-2 rounded-full bg-blue-500" />
-                <span className="font-semibold text-blue-400">Gemini 3.5 Flash-Lite</span>
+                <span className="font-semibold text-blue-400">
+                  {results?.gemini?.model_used || "Gemini 3.5 Flash-Lite"}
+                </span>
               </div>
               {results?.gemini && (
                 <div className="flex gap-3 text-xs text-blue-400/80 font-medium">
@@ -122,7 +130,9 @@ export default function CompareInterface() {
             <div className="px-4 py-3 border-b border-green-500/20 bg-green-500/10 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <div className="h-2 w-2 rounded-full bg-green-500" />
-                <span className="font-semibold text-green-400">Qwen 2.5 (0.5B)</span>
+                <span className="font-semibold text-green-400">
+                  {results?.qwen?.model_used || "Qwen 2.5 (OSS)"}
+                </span>
               </div>
               {results?.qwen && (
                 <div className="flex gap-3 text-xs text-green-400/80 font-medium">

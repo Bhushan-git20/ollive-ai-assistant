@@ -6,6 +6,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Send, Bot, User, ShieldAlert, Wrench, ThumbsUp, ThumbsDown, Copy, Check } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { getApiUrl } from "@/lib/utils";
+import { getOrCreateSession } from "@/lib/session";
 
 interface Message {
   id?: number;
@@ -15,6 +16,7 @@ interface Message {
   tokens?: number;
   tool_used?: string | null;
   guardrail_triggered?: boolean;
+  model_used?: string | null;
   rating?: number;
 }
 
@@ -47,15 +49,18 @@ const getPureShuffle = (templates: string[], seed: string): string[] => {
   return shuffled;
 };
 
-export default function ChatInterface({ activeModel, systemPrompt }: { activeModel: string, systemPrompt?: string }) {
+export default function ChatInterface({
+  activeModel = "gemini-3.5-flash-lite",
+  systemPrompt,
+}: {
+  activeModel?: string;
+  systemPrompt?: string;
+}) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  
-  // Hardcoded session ID for simplicity
-  const sessionId = "session_123";
 
   const [prevModel, setPrevModel] = useState(activeModel);
   const [displayTemplates, setDisplayTemplates] = useState<string[]>(() => {
@@ -71,7 +76,13 @@ export default function ChatInterface({ activeModel, systemPrompt }: { activeMod
   useEffect(() => {
     const fetchHistory = async () => {
       try {
-        const res = await fetch(getApiUrl(`/api/history/${sessionId}?model=${activeModel}`));
+        const session = getOrCreateSession();
+        if (!session) return;
+        const res = await fetch(getApiUrl(`/api/history/${session.sessionId}?model=${activeModel}`), {
+          headers: {
+            "X-Session-Token": session.sessionToken,
+          },
+        });
         if (res.ok) {
           const data = await res.json();
           // Transform history to match Message interface
@@ -106,9 +117,13 @@ export default function ChatInterface({ activeModel, systemPrompt }: { activeMod
     });
 
     try {
+      const session = getOrCreateSession();
       await fetch(getApiUrl(`/api/rate/${messageId}`), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(session ? { "X-Session-Token": session.sessionToken } : {}),
+        },
         body: JSON.stringify({ rating })
       });
     } catch (err) {
@@ -125,6 +140,8 @@ export default function ChatInterface({ activeModel, systemPrompt }: { activeMod
   const handleSubmit = async (overrideInput?: string) => {
     const textToSubmit = overrideInput || input;
     if (!textToSubmit.trim() || isLoading) return;
+    const session = getOrCreateSession();
+    if (!session) return;
 
     const userMessage: Message = { role: "user", content: textToSubmit };
     
@@ -135,9 +152,12 @@ export default function ChatInterface({ activeModel, systemPrompt }: { activeMod
     try {
       const res = await fetch(getApiUrl("/api/chat/stream"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Session-Token": session.sessionToken,
+        },
         body: JSON.stringify({
-          session_id: sessionId,
+          session_id: session.sessionId,
           model: activeModel,
           message: textToSubmit,
           system_prompt: systemPrompt
@@ -176,14 +196,19 @@ export default function ChatInterface({ activeModel, systemPrompt }: { activeMod
                   }
                   
                   if (data.is_done) {
-                     if (data.message_id) {
-                       setMessages(prev => {
-                         const newMsgs = [...prev];
-                         newMsgs[newMsgs.length - 1] = { ...newMsgs[newMsgs.length - 1], id: data.message_id };
-                         return newMsgs;
-                       });
-                     }
-                     break;
+                    setMessages(prev => {
+                      const newMsgs = [...prev];
+                      const currentAssistant = newMsgs[newMsgs.length - 1];
+                      newMsgs[newMsgs.length - 1] = {
+                        ...currentAssistant,
+                        ...(data.content ? { content: currentAssistant.content + data.content } : {}),
+                        ...(data.message_id ? { id: data.message_id } : {}),
+                        ...(data.model_used ? { model_used: data.model_used } : {}),
+                        ...(data.guardrail_triggered ? { guardrail_triggered: true } : {}),
+                      };
+                      return newMsgs;
+                    });
+                    break;
                   }
 
                   setMessages(prev => {
@@ -193,6 +218,7 @@ export default function ChatInterface({ activeModel, systemPrompt }: { activeMod
                       ...currentAssistant,
                       content: currentAssistant.content + data.content,
                       tool_used: data.tool_used || currentAssistant.tool_used,
+                      guardrail_triggered: Boolean(data.guardrail_triggered || currentAssistant.guardrail_triggered),
                     };
                     return newMsgs;
                   });
@@ -265,6 +291,11 @@ export default function ChatInterface({ activeModel, systemPrompt }: { activeMod
                   {/* Metadata tags */}
                   {msg.role === "assistant" && (
                     <div className="flex flex-wrap gap-2 mt-2 ml-1 items-center">
+                      {msg.model_used && (
+                        <span className="text-[10px] text-muted-foreground bg-muted px-2 py-0.5 rounded-full">
+                          {msg.model_used}
+                        </span>
+                      )}
                       {msg.latency && (
                         <span className="text-[10px] text-muted-foreground bg-muted px-2 py-0.5 rounded-full">
                           ⏱ {msg.latency.toFixed(0)}ms

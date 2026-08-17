@@ -10,6 +10,7 @@ import EvalDashboard from "@/components/EvalDashboard";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { Textarea } from "@/components/ui/textarea";
 import { getApiUrl } from "@/lib/utils";
+import { getOrCreateSession } from "@/lib/session";
 
 export default function Home() {
   const [activeModel, setActiveModel] = useState("gemini-3.5-flash-lite");
@@ -17,8 +18,13 @@ export default function Home() {
 
   const handleClearHistory = async () => {
     try {
-      const res = await fetch(getApiUrl(`/api/history/session_123?model=${activeModel}`), {
-        method: "DELETE"
+      const session = getOrCreateSession();
+      if (!session) return;
+      const res = await fetch(getApiUrl(`/api/history/${session.sessionId}?model=${activeModel}`), {
+        method: "DELETE",
+        headers: {
+          "X-Session-Token": session.sessionToken,
+        },
       });
       if (res.ok) {
         window.location.reload(); 

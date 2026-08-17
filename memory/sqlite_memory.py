@@ -1,6 +1,9 @@
+import hashlib
+import hmac
 import os
 import sqlite3
 from datetime import datetime, timezone
+from typing import Optional
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "../data/memory.db")
 
@@ -29,6 +32,11 @@ def _resolve_history_models(model: str) -> tuple[str, ...]:
     return (model,)
 
 
+def _hash_token(token: str) -> str:
+    """Return SHA-256 hex digest for a session ownership token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def init_db():
     conn = get_connection()
     conn.execute("""
@@ -41,6 +49,13 @@ def init_db():
             timestamp TEXT NOT NULL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            owner_token_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+    """)
     try:
         conn.execute("ALTER TABLE chat_history ADD COLUMN rating INTEGER DEFAULT 0")
     except sqlite3.OperationalError:
@@ -51,6 +66,64 @@ def init_db():
     )
     conn.commit()
     conn.close()
+
+
+def get_session_owner_hash(session_id: str) -> Optional[str]:
+    """Return stored owner token hash for session_id, or None if unclaimed."""
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT owner_token_hash FROM sessions WHERE session_id=?",
+        (session_id,),
+    ).fetchone()
+    conn.close()
+    return str(row["owner_token_hash"]) if row else None
+
+
+def session_has_history(session_id: str) -> bool:
+    """Return True if any chat messages exist for session_id."""
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT 1 FROM chat_history WHERE session_id=? LIMIT 1",
+        (session_id,),
+    ).fetchone()
+    conn.close()
+    return row is not None
+
+
+def claim_session(session_id: str, session_token: str) -> bool:
+    """Claim ownership of an unclaimed session_id; return True if caller is owner."""
+    token_hash = _hash_token(session_token)
+    conn = get_connection()
+    conn.execute(
+        "INSERT OR IGNORE INTO sessions (session_id, owner_token_hash, created_at) VALUES (?, ?, ?)",
+        (session_id, token_hash, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    row = conn.execute(
+        "SELECT owner_token_hash FROM sessions WHERE session_id=?",
+        (session_id,),
+    ).fetchone()
+    conn.close()
+    return row is not None and hmac.compare_digest(str(row["owner_token_hash"]), token_hash)
+
+
+def verify_session_token(session_id: str, session_token: str) -> bool:
+    """Verify whether session_token matches the recorded owner of session_id."""
+    owner_hash = get_session_owner_hash(session_id)
+    if owner_hash is None:
+        return False
+    return hmac.compare_digest(owner_hash, _hash_token(session_token))
+
+
+def get_message_session_id(message_id: int) -> Optional[str]:
+    """Return the session_id owning a given chat_history message ID, if found."""
+    conn = get_connection()
+    row = conn.execute(
+        "SELECT session_id FROM chat_history WHERE id=?",
+        (message_id,),
+    ).fetchone()
+    conn.close()
+    return str(row["session_id"]) if row else None
 
 
 def save_message(session_id: str, model: str, role: str, content: str) -> int:
