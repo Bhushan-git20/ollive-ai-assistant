@@ -49,6 +49,7 @@ class ChatResponse(BaseModel):
     tokens: int = Field(..., ge=0)
     tool_used: Optional[str] = None
     guardrail_triggered: bool = False
+    model_used: Optional[str] = None
 
 
 class ChatMessageOut(BaseModel):
@@ -104,6 +105,7 @@ class CompareModelResult(BaseModel):
     content: str
     latency: float = Field(..., ge=0.0)
     tokens: int = Field(..., ge=0)
+    model_used: Optional[str] = None
 
 
 class CompareResponse(BaseModel):

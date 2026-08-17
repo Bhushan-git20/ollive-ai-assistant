@@ -1,5 +1,6 @@
 import hmac
 import json
+import logging
 import os
 import threading
 from typing import Optional
@@ -14,16 +15,24 @@ from fastapi.staticfiles import StaticFiles
 
 load_dotenv()
 
+logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+logger = logging.getLogger("ollive.server")
+
 # Internal modules
 from eval.eval_runner import EVAL_RESULTS_JSON_PATH, main as run_eval_main
 from guardrails.safety_filter import check_input, check_output
 from memory.sqlite_memory import (
+    claim_session,
     clear_history,
     count_history,
     get_history,
+    get_message_session_id,
+    get_session_owner_hash,
     init_db,
     rate_message,
     save_message,
+    session_has_history,
+    verify_session_token,
 )
 from observability.logger import (
     count_eval_history,
@@ -95,6 +104,7 @@ app.add_middleware(
 )
 
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+session_token_header = APIKeyHeader(name="X-Session-Token", auto_error=False)
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +156,7 @@ async def validation_exception_handler(
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled server error on %s %s", request.method, request.url.path)
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content=_error_payload(
@@ -160,6 +171,11 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 # ---------------------------------------------------------------------------
 # Auth & Model Resolution Helpers
 # ---------------------------------------------------------------------------
+
+def _is_valid_admin_api_key(api_key: Optional[str]) -> bool:
+    expected_key = os.getenv("OLLIVE_API_KEY")
+    return bool(api_key and expected_key and hmac.compare_digest(api_key, expected_key))
+
 
 def verify_api_key(api_key: Optional[str] = Security(api_key_header)) -> str:
     """Validate X-API-Key header against OLLIVE_API_KEY environment variable."""
@@ -180,6 +196,56 @@ def verify_api_key(api_key: Optional[str] = Security(api_key_header)) -> str:
             detail="Invalid API key.",
         )
     return api_key
+
+
+def _authorize_session_access(
+    session_id: str,
+    session_token: Optional[str],
+    api_key: Optional[str],
+    *,
+    require_token_if_unclaimed: bool,
+) -> None:
+    """Enforce session ownership via X-Session-Token or admin X-API-Key."""
+    if _is_valid_admin_api_key(api_key):
+        return
+
+    owner_hash = get_session_owner_hash(session_id)
+    if owner_hash is not None:
+        if not session_token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Missing X-Session-Token header for protected session.",
+            )
+        if not verify_session_token(session_id, session_token):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to access this session.",
+            )
+        return
+
+    has_existing = session_has_history(session_id)
+    if has_existing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Session history requires owner credentials or admin API key.",
+        )
+
+    if session_token:
+        if len(session_token.strip()) < 16:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid X-Session-Token format.",
+            )
+        if not claim_session(session_id, session_token):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not authorized to claim this session.",
+            )
+    elif require_token_if_unclaimed:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing X-Session-Token or X-API-Key header.",
+        )
 
 
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -226,13 +292,21 @@ def health_check() -> HealthResponse:
     return HealthResponse(status="ok", version="1.0.0")
 
 
-@app.get("/api/history/{session_id}", response_model=HistoryResponse, responses=COMMON_ERROR_RESPONSES)
+@app.get("/api/history/{session_id}", response_model=HistoryResponse, responses=AUTH_ERROR_RESPONSES)
 def get_chat_history(
     session_id: str,
     model: str = Query(..., min_length=1),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    session_token: Optional[str] = Security(session_token_header),
+    api_key: Optional[str] = Security(api_key_header),
 ) -> HistoryResponse:
+    _authorize_session_access(
+        session_id,
+        session_token,
+        api_key,
+        require_token_if_unclaimed=True,
+    )
     total = count_history(session_id, model)
     rows = get_history(session_id, model, limit=limit, offset=offset)
     items = [ChatMessageOut(**r) for r in rows]
@@ -247,8 +321,19 @@ def get_chat_history(
     )
 
 
-@app.delete("/api/history/{session_id}", response_model=StatusResponse, responses=COMMON_ERROR_RESPONSES)
-def delete_chat_history(session_id: str, model: str = Query(..., min_length=1)) -> StatusResponse:
+@app.delete("/api/history/{session_id}", response_model=StatusResponse, responses=AUTH_ERROR_RESPONSES)
+def delete_chat_history(
+    session_id: str,
+    model: str = Query(..., min_length=1),
+    session_token: Optional[str] = Security(session_token_header),
+    api_key: Optional[str] = Security(api_key_header),
+) -> StatusResponse:
+    _authorize_session_access(
+        session_id,
+        session_token,
+        api_key,
+        require_token_if_unclaimed=True,
+    )
     clear_history(session_id, model)
     return StatusResponse(status="success", message=f"Cleared history for session '{session_id}'.")
 
@@ -271,12 +356,23 @@ def get_observability_stats(
     )
 
 
-@app.post("/api/chat", response_model=ChatResponse, responses=COMMON_ERROR_RESPONSES)
-def chat(request: ChatRequest) -> ChatResponse:
+@app.post("/api/chat", response_model=ChatResponse, responses=AUTH_ERROR_RESPONSES)
+def chat(
+    request: ChatRequest,
+    session_token: Optional[str] = Security(session_token_header),
+    api_key: Optional[str] = Security(api_key_header),
+) -> ChatResponse:
     user_input = request.message
     session_id = request.session_id
     model_choice = request.model
     system_prompt = request.system_prompt
+
+    _authorize_session_access(
+        session_id,
+        session_token,
+        api_key,
+        require_token_if_unclaimed=False,
+    )
 
     is_safe, reason = check_input(user_input)
     if not is_safe:
@@ -288,16 +384,23 @@ def chat(request: ChatRequest) -> ChatResponse:
             tokens=0,
             tool_used=None,
             guardrail_triggered=True,
+            model_used=None,
         )
 
     tool_name, tool_result = route_tool(user_input)
     fresh_history = get_history(session_id, model_choice)
+    actual_model_used = model_choice
+    generation_succeeded = False
 
     try:
         if "gemini" in model_choice.lower():
-            from models.gemini_model import generate as gemini_generate
+            from models.gemini_model import (
+                generate as gemini_generate,
+                get_last_used_model as gemini_get_last_used_model,
+            )
 
             gemini_id = _resolve_gemini_model_id(model_choice)
+            actual_model_used = gemini_id
             response, p_tok, c_tok, latency = gemini_generate(
                 user_input,
                 fresh_history,
@@ -305,28 +408,48 @@ def chat(request: ChatRequest) -> ChatResponse:
                 system_prompt=system_prompt,
                 model_name=gemini_id,
             )
+            resolved = gemini_get_last_used_model()
+            if resolved:
+                actual_model_used = gemini_id
         else:
-            from models.qwen_model import generate as qwen_generate
+            from models.qwen_model import (
+                generate as qwen_generate,
+                get_last_used_model as qwen_get_last_used_model,
+                reset_last_used_model as qwen_reset_last_used_model,
+            )
 
+            qwen_reset_last_used_model()
             response, p_tok, c_tok, latency = qwen_generate(
                 user_input,
                 fresh_history,
                 tool_context=tool_result or "",
                 system_prompt=system_prompt,
             )
+            actual_model_used = qwen_get_last_used_model()
+        generation_succeeded = True
         save_message(session_id, model_choice, "user", user_input)
-    except Exception as exc:
-        response = f"⚠️ Model error: {exc}"
+    except Exception:
+        logger.exception("Chat generation failed for model=%s", model_choice)
+        response = "⚠️ The selected model is temporarily unavailable. Please try again later."
         p_tok, c_tok, latency = 0, 0, 0.0
 
     out_safe, out_reason = check_output(response)
     if not out_safe:
         response = out_reason
-        log_request(session_id, model_choice, p_tok, c_tok, latency, guardrail_triggered=True, tool_used=tool_name)
+        log_request(
+            session_id,
+            actual_model_used,
+            p_tok,
+            c_tok,
+            latency,
+            guardrail_triggered=True,
+            tool_used=tool_name,
+        )
     else:
-        log_request(session_id, model_choice, p_tok, c_tok, latency, tool_used=tool_name)
+        log_request(session_id, actual_model_used, p_tok, c_tok, latency, tool_used=tool_name)
 
-    save_message(session_id, model_choice, "assistant", response)
+    if generation_succeeded:
+        save_message(session_id, model_choice, "assistant", response)
 
     return ChatResponse(
         role="assistant",
@@ -335,29 +458,45 @@ def chat(request: ChatRequest) -> ChatResponse:
         tokens=int(c_tok),
         tool_used=f"{tool_name} -> {tool_result}" if tool_result else None,
         guardrail_triggered=not out_safe,
+        model_used=actual_model_used if generation_succeeded else None,
     )
 
 
 @app.post(
     "/api/chat/stream",
     responses={
-        **COMMON_ERROR_RESPONSES,
+        **AUTH_ERROR_RESPONSES,
         200: {
             "description": "Server-Sent Events stream of assistant tokens.",
             "content": {"text/event-stream": {"schema": {"type": "string"}}},
         },
     },
 )
-def chat_stream(request: ChatRequest) -> StreamingResponse:
+def chat_stream(
+    request: ChatRequest,
+    session_token: Optional[str] = Security(session_token_header),
+    api_key: Optional[str] = Security(api_key_header),
+) -> StreamingResponse:
+    import time
+
     user_input = request.message
     session_id = request.session_id
     model_choice = request.model
     system_prompt = request.system_prompt
 
+    _authorize_session_access(
+        session_id,
+        session_token,
+        api_key,
+        require_token_if_unclaimed=False,
+    )
+
     is_safe, reason = check_input(user_input)
     if not is_safe:
+        log_request(session_id, model_choice, len(user_input.split()), 0, 0.0, guardrail_triggered=True)
+
         def err_stream():
-            yield f"data: {json.dumps({'content': f'🚫 {reason}', 'tool_used': None})}\n\n"
+            yield f"data: {json.dumps({'content': f'🚫 {reason}', 'tool_used': None, 'guardrail_triggered': True, 'is_done': True})}\n\n"
 
         return StreamingResponse(err_stream(), media_type="text/event-stream")
 
@@ -366,11 +505,14 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
 
     def generate_responses():
         tool_str = f"{tool_name} -> {tool_result}" if tool_result else None
+        start_time = time.time()
+        actual_model_used = model_choice
         try:
             if "gemini" in model_choice.lower():
                 from models.gemini_model import generate_stream as gemini_generate_stream
 
                 gemini_id = _resolve_gemini_model_id(model_choice)
+                actual_model_used = gemini_id
                 stream = gemini_generate_stream(
                     user_input,
                     fresh_history,
@@ -379,8 +521,13 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
                     model_name=gemini_id,
                 )
             else:
-                from models.qwen_model import generate_stream as qwen_generate_stream
+                from models.qwen_model import (
+                    generate_stream as qwen_generate_stream,
+                    get_last_used_model as qwen_get_last_used_model,
+                    reset_last_used_model as qwen_reset_last_used_model,
+                )
 
+                qwen_reset_last_used_model()
                 stream = qwen_generate_stream(
                     user_input,
                     fresh_history,
@@ -388,35 +535,74 @@ def chat_stream(request: ChatRequest) -> StreamingResponse:
                     system_prompt=system_prompt,
                 )
 
-            full_response = ""
+            # Buffer full output before yielding to validate safety across chunk boundaries
+            chunks: list[str] = []
             for chunk in stream:
-                full_response += chunk
-                payload = {"content": chunk, "tool_used": tool_str, "is_done": False}
-                yield f"data: {json.dumps(payload)}\n\n"
+                if chunk:
+                    chunks.append(chunk)
+
+            if "gemini" not in model_choice.lower():
+                from models.qwen_model import get_last_used_model as qwen_get_last_used_model
+
+                actual_model_used = qwen_get_last_used_model()
+
+            latency_ms = (time.time() - start_time) * 1000
+            full_response = "".join(chunks)
 
             out_safe, out_reason = check_output(full_response)
             if not out_safe:
-                yield f"data: {json.dumps({'content': f'\\n\\n🚫 {out_reason}', 'is_done': False})}\n\n"
+                save_message(session_id, model_choice, "user", user_input)
+                msg_id = save_message(session_id, model_choice, "assistant", out_reason)
+                log_request(
+                    session_id,
+                    actual_model_used,
+                    len(user_input.split()),
+                    0,
+                    latency_ms,
+                    guardrail_triggered=True,
+                    tool_used=tool_name,
+                )
+                yield f"data: {json.dumps({'content': out_reason, 'tool_used': None, 'guardrail_triggered': True, 'is_done': False})}\n\n"
+                yield f"data: {json.dumps({'content': '', 'is_done': True, 'message_id': msg_id, 'model_used': actual_model_used, 'guardrail_triggered': True})}\n\n"
+                return
 
             save_message(session_id, model_choice, "user", user_input)
             msg_id = save_message(session_id, model_choice, "assistant", full_response)
             log_request(
                 session_id,
-                model_choice,
+                actual_model_used,
                 len(user_input.split()),
                 len(full_response.split()),
-                0.0,
+                latency_ms,
                 tool_used=tool_name,
             )
-            yield f"data: {json.dumps({'content': '', 'is_done': True, 'message_id': msg_id})}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            for chunk in chunks:
+                payload = {"content": chunk, "tool_used": tool_str, "is_done": False}
+                yield f"data: {json.dumps(payload)}\n\n"
+
+            yield f"data: {json.dumps({'content': '', 'is_done': True, 'message_id': msg_id, 'model_used': actual_model_used})}\n\n"
+        except Exception:
+            logger.exception("Chat stream failed for model=%s", model_choice)
+            yield f"data: {json.dumps({'error': 'The selected model is temporarily unavailable. Please try again later.'})}\n\n"
 
     return StreamingResponse(generate_responses(), media_type="text/event-stream")
 
 
-@app.post("/api/rate/{message_id}", response_model=RateResponse, responses=COMMON_ERROR_RESPONSES)
-def rate(message_id: int, req: RateRequest) -> RateResponse:
+@app.post("/api/rate/{message_id}", response_model=RateResponse, responses=AUTH_ERROR_RESPONSES)
+def rate(
+    message_id: int,
+    req: RateRequest,
+    session_token: Optional[str] = Security(session_token_header),
+    api_key: Optional[str] = Security(api_key_header),
+) -> RateResponse:
+    msg_session = get_message_session_id(message_id)
+    if msg_session is not None:
+        _authorize_session_access(
+            msg_session,
+            session_token,
+            api_key,
+            require_token_if_unclaimed=True,
+        )
     rate_message(message_id, req.rating)
     return RateResponse(status="success", message_id=message_id, rating=req.rating)
 
@@ -497,8 +683,18 @@ def get_evaluation_history(
     )
 
 
-@app.post("/api/compare", response_model=CompareResponse, responses=COMMON_ERROR_RESPONSES)
-def compare(request: CompareRequest) -> CompareResponse:
+@app.post("/api/compare", response_model=CompareResponse, responses=AUTH_ERROR_RESPONSES)
+def compare(
+    request: CompareRequest,
+    session_token: Optional[str] = Security(session_token_header),
+    api_key: Optional[str] = Security(api_key_header),
+) -> CompareResponse:
+    _authorize_session_access(
+        request.session_id,
+        session_token,
+        api_key,
+        require_token_if_unclaimed=False,
+    )
     user_input = request.message
 
     is_safe, reason = check_input(user_input)
@@ -507,6 +703,7 @@ def compare(request: CompareRequest) -> CompareResponse:
 
     tool_name, tool_result = route_tool(user_input)
 
+    g_model_used: Optional[str] = DEFAULT_GEMINI_MODEL
     try:
         from models.gemini_model import generate as gemini_gen
 
@@ -515,22 +712,31 @@ def compare(request: CompareRequest) -> CompareResponse:
         )
         g_safe, g_reason = check_output(g_resp)
         g_resp = g_resp if g_safe else g_reason
-    except Exception as exc:
-        g_resp, g_ct, g_lat = f"Error: {exc}", 0, 0.0
+    except Exception:
+        logger.exception("Compare Gemini invocation failed")
+        g_resp, g_ct, g_lat, g_model_used = "Model temporarily unavailable. Please try again later.", 0, 0.0, None
 
+    q_model_used: Optional[str] = None
     try:
-        from models.qwen_model import generate as qwen_gen
+        from models.qwen_model import (
+            generate as qwen_gen,
+            get_last_used_model as qwen_get_last_used_model,
+            reset_last_used_model as qwen_reset_last_used_model,
+        )
 
+        qwen_reset_last_used_model()
         q_resp, _, q_ct, q_lat = qwen_gen(user_input, [], tool_context=tool_result or "")
+        q_model_used = qwen_get_last_used_model()
         q_safe, q_reason = check_output(q_resp)
         q_resp = q_resp if q_safe else q_reason
-    except Exception as exc:
-        q_resp, q_ct, q_lat = f"Error: {exc}", 0, 0.0
+    except Exception:
+        logger.exception("Compare Qwen invocation failed")
+        q_resp, q_ct, q_lat, q_model_used = "Model temporarily unavailable. Please try again later.", 0, 0.0, None
 
     return CompareResponse(
         tool_used=f"{tool_name} -> {tool_result}" if tool_result else None,
-        gemini=CompareModelResult(content=g_resp, latency=float(g_lat), tokens=int(g_ct)),
-        qwen=CompareModelResult(content=q_resp, latency=float(q_lat), tokens=int(q_ct)),
+        gemini=CompareModelResult(content=g_resp, latency=float(g_lat), tokens=int(g_ct), model_used=g_model_used),
+        qwen=CompareModelResult(content=q_resp, latency=float(q_lat), tokens=int(q_ct), model_used=q_model_used),
     )
 
 

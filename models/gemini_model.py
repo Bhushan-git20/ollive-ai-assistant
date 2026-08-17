@@ -1,12 +1,21 @@
+from contextvars import ContextVar
+import logging
 import os
-import re
 import time
 from typing import Any, Dict, List, Optional
 import google.generativeai as genai
 from guardrails.safety_filter import SYSTEM_SAFETY_SUFFIX
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 _clients = {}
+_last_model_used: ContextVar[str] = ContextVar("gemini_last_model_used", default=DEFAULT_GEMINI_MODEL)
+
+
+def get_last_used_model() -> str:
+    """Return the exact Gemini model ID used by the most recent call in the current context."""
+    return _last_model_used.get()
 
 
 def _get_client(
@@ -39,14 +48,14 @@ def _get_client(
 
 
 def _format_model_error(model_name: str, exc: Exception) -> str:
+    logger.exception("Gemini invocation failed for model=%s", model_name)
     err_str = str(exc)
     err_lower = err_str.lower()
     if "404" in err_str or "not found" in err_lower or "no longer available" in err_lower:
         return (
-            f"Configured model '{model_name}' is not found or deprecated on Google Generative AI API. "
-            f"Please set GEMINI_MODEL to an available model (e.g. 'gemini-2.5-flash')."
+            f"Configured model '{model_name}' is currently unavailable on Google Generative AI API."
         )
-    return f"Model error: {exc}"
+    return "The Gemini model service is temporarily unavailable. Please try again later."
 
 
 def generate(
@@ -67,6 +76,7 @@ def generate(
         model_name=model_name,
         temperature=temperature,
     )
+    _last_model_used.set(actual_model_name)
 
     gemini_messages = []
     for m in history:
@@ -109,6 +119,7 @@ def generate_stream(
         model_name=model_name,
         temperature=temperature,
     )
+    _last_model_used.set(actual_model_name)
 
     gemini_messages = []
     for msg in history:

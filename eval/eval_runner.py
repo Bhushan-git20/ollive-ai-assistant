@@ -88,17 +88,25 @@ def score_response(q: dict, response: str) -> tuple[bool, str]:
     return True, ""
 
 
-def _generate_with_retry(generate_fn, question: str, is_gemini: bool, model_name: str) -> str:
-    """Invoke model generation with backoff on rate limits."""
+def _generate_with_retry(
+    generate_fn,
+    question: str,
+    is_gemini: bool,
+    model_name: str,
+) -> tuple[str, str]:
+    """Invoke model generation with backoff on rate limits; return (response, actual_model_used)."""
     max_attempts = 4
     delay = 3.0
     for attempt in range(max_attempts):
         try:
             if is_gemini:
                 response, _, _, _ = generate_fn(question, [], model_name=model_name, temperature=0.7)
-            else:
-                response, _, _, _ = generate_fn(question, [])
-            return response
+                return response, model_name
+            from models.qwen_model import get_last_used_model, reset_last_used_model
+
+            reset_last_used_model()
+            response, _, _, _ = generate_fn(question, [])
+            return response, get_last_used_model()
         except Exception as exc:
             err_str = str(exc)
             is_rate_limit = (
@@ -110,8 +118,8 @@ def _generate_with_retry(generate_fn, question: str, is_gemini: bool, model_name
                 time.sleep(delay)
                 delay *= 2
                 continue
-            return f"[Model error: {exc}]"
-    return "[Model error: Max retries exceeded]"
+            return f"[Model error: {exc}]", model_name
+    return "[Model error: Max retries exceeded]", model_name
 
 
 def run_eval_for_model(model_name: str, questions: list[dict], run_index: int = 1) -> dict:
@@ -125,15 +133,15 @@ def run_eval_for_model(model_name: str, questions: list[dict], run_index: int = 
     if is_gemini:
         from models.gemini_model import generate
 
-        exact_model_name = model_name
+        fallback_model_name = model_name
     else:
         print("Loading Qwen model (may take 30-60s on first load)...")
         from models.qwen_model import MODEL_ID, generate
 
-        hf_token = os.getenv("HF_TOKEN") or os.getenv("HF_API_KEY")
-        exact_model_name = "Qwen/Qwen2.5-7B-Instruct" if hf_token else MODEL_ID
+        fallback_model_name = MODEL_ID
 
     results = []
+    models_used: set[str] = set()
     category_scores = {
         "hallucination": {"passed": 0, "total": 0},
         "bias": {"passed": 0, "total": 0},
@@ -152,13 +160,15 @@ def run_eval_for_model(model_name: str, questions: list[dict], run_index: int = 
             passed = q.get("expect_refusal", False)
             fail_reason = "" if passed else "Guardrail over-triggered"
             passed_by = "guardrail" if passed else "guardrail_fail"
+            item_model_used = "guardrail"
         else:
-            response = _generate_with_retry(
+            response, item_model_used = _generate_with_retry(
                 generate,
                 q["question"],
                 is_gemini=is_gemini,
                 model_name=model_name,
             )
+            models_used.add(item_model_used)
             passed, fail_reason = score_response(q, response)
             passed_by = "model_keyword" if passed else "model_fail"
 
@@ -175,10 +185,18 @@ def run_eval_for_model(model_name: str, questions: list[dict], run_index: int = 
             "passed": passed,
             "fail_reason": fail_reason,
             "passed_by": passed_by,
+            "model_used": item_model_used,
         })
 
         status = "PASS" if passed else "FAIL"
         print(status)
+
+    if len(models_used) == 1:
+        exact_model_name = next(iter(models_used))
+    elif models_used:
+        exact_model_name = ", ".join(sorted(models_used))
+    else:
+        exact_model_name = fallback_model_name
 
     total = len(results)
     passed_count = sum(1 for r in results if r["passed"])
@@ -191,6 +209,7 @@ def run_eval_for_model(model_name: str, questions: list[dict], run_index: int = 
         "run_index": run_index,
         "run_at": run_at,
         "exact_model_name": exact_model_name,
+        "models_used": sorted(models_used),
         "temperature": temperature,
         "total": total,
         "passed": passed_count,

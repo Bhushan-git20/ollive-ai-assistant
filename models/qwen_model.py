@@ -1,16 +1,34 @@
-import time
-import os
-import requests
+from contextvars import ContextVar
 import json
+import logging
+import os
 import threading
-from typing import List, Dict, Any
+import time
+from typing import Any, Dict, List
+
+import requests
 from guardrails.safety_filter import SYSTEM_SAFETY_SUFFIX
 
-MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
+logger = logging.getLogger(__name__)
+
+LOCAL_MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
+API_MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
+MODEL_ID = LOCAL_MODEL_ID
 API_URL = "https://api-inference.huggingface.co/models/Qwen/Qwen2.5-7B-Instruct/v1/chat/completions"
 
 _pipeline = None
 _model_lock = threading.Lock()
+_last_model_used: ContextVar[str] = ContextVar("qwen_last_model_used", default=LOCAL_MODEL_ID)
+
+
+def get_last_used_model() -> str:
+    """Return the exact Qwen model ID used by the most recent call in the current context."""
+    return _last_model_used.get()
+
+
+def reset_last_used_model() -> None:
+    """Reset the tracked Qwen model ID before dispatching a new request."""
+    _last_model_used.set(LOCAL_MODEL_ID)
 
 def _load_pipeline():
     global _pipeline
@@ -53,7 +71,7 @@ def generate(prompt: str, history: List[Dict[str, Any]], tool_context: str = "",
                 "Content-Type": "application/json"
             }
             payload = {
-                "model": "Qwen/Qwen2.5-7B-Instruct",
+                "model": API_MODEL_ID,
                 "messages": messages,
                 "max_tokens": 512,
                 "temperature": 0.7,
@@ -66,11 +84,14 @@ def generate(prompt: str, history: List[Dict[str, Any]], tool_context: str = "",
                 latency_ms = (time.time() - start) * 1000
                 prompt_tokens = sum(len(m["content"].split()) for m in messages)
                 completion_tokens = len(text.split())
+                _last_model_used.set(API_MODEL_ID)
                 return text, prompt_tokens, completion_tokens, latency_ms
-        except Exception as api_err:
-            print(f"HF Serverless API error: {api_err}. Falling back to local pipeline.", flush=True)
+            logger.warning("HF Serverless API returned status %s; falling back to %s.", res.status_code, LOCAL_MODEL_ID)
+        except Exception:
+            logger.warning("HF Serverless API request failed; falling back to %s.", LOCAL_MODEL_ID, exc_info=True)
 
     # Local pipeline fallback
+    _last_model_used.set(LOCAL_MODEL_ID)
     pipe = _load_pipeline()
     with _model_lock:
         output = pipe(
@@ -92,6 +113,7 @@ def generate(prompt: str, history: List[Dict[str, Any]], tool_context: str = "",
 
     prompt_tokens = sum(len(m["content"].split()) for m in messages)
     completion_tokens = len(text.split())
+    _last_model_used.set(LOCAL_MODEL_ID)
 
     return text, prompt_tokens, completion_tokens, latency_ms
 
@@ -120,7 +142,7 @@ def generate_stream(prompt: str, history: List[Dict[str, Any]], tool_context: st
                 "Content-Type": "application/json"
             }
             payload = {
-                "model": "Qwen/Qwen2.5-7B-Instruct",
+                "model": API_MODEL_ID,
                 "messages": messages,
                 "max_tokens": 512,
                 "temperature": 0.7,
@@ -128,6 +150,7 @@ def generate_stream(prompt: str, history: List[Dict[str, Any]], tool_context: st
             }
             res = requests.post(API_URL, headers=headers, json=payload, stream=True, timeout=10)
             if res.status_code == 200:
+                _last_model_used.set(API_MODEL_ID)
                 for line in res.iter_lines():
                     if line:
                         decoded = line.decode('utf-8').strip()
@@ -143,16 +166,19 @@ def generate_stream(prompt: str, history: List[Dict[str, Any]], tool_context: st
                             except Exception:
                                 continue
                 return
-        except Exception as api_err:
-            print(f"HF Serverless Stream error: {api_err}. Falling back to local pipeline.", flush=True)
+            logger.warning("HF Serverless Stream returned status %s; falling back to %s.", res.status_code, LOCAL_MODEL_ID)
+        except Exception:
+            logger.warning("HF Serverless Stream request failed; falling back to %s.", LOCAL_MODEL_ID, exc_info=True)
 
     # Local pipeline fallback streaming
     from transformers import TextIteratorStreamer
     from threading import Thread
 
+    _last_model_used.set(LOCAL_MODEL_ID)
     pipe = _load_pipeline()
     streamer = TextIteratorStreamer(pipe.tokenizer, skip_prompt=True, skip_special_tokens=True)
-    
+    stream_errors: list[Exception] = []
+
     def locked_generate():
         with _model_lock:
             try:
@@ -165,11 +191,10 @@ def generate_stream(prompt: str, history: List[Dict[str, Any]], tool_context: st
                     top_p=0.9,
                     pad_token_id=pipe.tokenizer.eos_token_id,
                 )
-            except Exception as e:
-                import sys
-                print(f"Qwen stream error: {e}", file=sys.stderr)
+            except Exception as exc:
+                logger.exception("Local Qwen stream generation failed.")
+                stream_errors.append(RuntimeError("Model generation failed."))
                 if hasattr(streamer, "text_queue") and hasattr(streamer, "stop_signal"):
-                    streamer.text_queue.put(f"\n[Model Error: {e}]")
                     streamer.text_queue.put(streamer.stop_signal)
 
     thread = Thread(target=locked_generate)
@@ -177,3 +202,7 @@ def generate_stream(prompt: str, history: List[Dict[str, Any]], tool_context: st
 
     for new_text in streamer:
         yield new_text
+
+    thread.join(timeout=5)
+    if stream_errors:
+        raise stream_errors[0]
