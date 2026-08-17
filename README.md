@@ -129,9 +129,13 @@ The backend is built with FastAPI, providing interactive OpenAPI documentation a
   - `EvalHistoryResponse` with `EvalRunOut`
   - `ErrorResponse`
 - **Pagination:** List endpoints (`GET /api/history/{session_id}`, `GET /api/stats`, `GET /api/eval/history`) support standardized `limit` (1–100) and `offset` query parameters with `total` and `has_more` indicators.
-- **API Key Security:** Sensitive administrative routes (such as triggering live eval runs via `POST /api/eval/run`) are protected by an `X-API-Key` header validated against the `OLLIVE_API_KEY` environment variable. The key is entered dynamically by the operator in the frontend dashboard and is never baked into client bundles.
-- **Uniform Error Handling:** Custom global exception handlers intercept `HTTPException`, `RequestValidationError`, and unexpected `Exception`s, returning a sanitized `ErrorResponse` JSON with HTTP status code and path while preventing internal stack traces or database errors from leaking to users.
-- **Dead-Model Resilience:** Model endpoints resolve through `os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")` and return clear, actionable provider diagnostics if an upstream model is deprecated or unreachable.
+- **API Key & Session Ownership Security:**
+  - Administrative routes (such as `POST /api/eval/run`) require `X-API-Key` validated against `OLLIVE_API_KEY` (entered dynamically in the UI dashboard).
+  - Conversation history routes (`GET /api/history/{session_id}`, `DELETE /api/history/{session_id}`) and session-scoped actions enforce per-session ownership using `X-Session-Token` (stored per browser in `localStorage` alongside a unique `crypto.randomUUID()` `session_id` and verified against SHA-256 hashes in SQLite) or admin `X-API-Key`.
+- **Buffered Streaming Guardrails:** `POST /api/chat/stream` buffers generated model output and runs `check_output()` before exposing any tokens over SSE or saving to history.
+- **Actual Model Attribution (`model_used`):** When `HF_TOKEN`/`HF_API_KEY` is configured, Qwen attempts hosted `Qwen/Qwen2.5-7B-Instruct` and falls back to local `Qwen/Qwen2.5-0.5B-Instruct`; API responses, observability logs, compare cards, and `eval_runner.py` record which model actually generated each response.
+- **Uniform & Sanitized Error Handling:** Global exception handlers and model wrappers log internal tracebacks server-side while returning sanitized `ErrorResponse` / user-safe error messages without leaking raw provider errors or stack traces.
+- **Dead-Model Resilience:** Model endpoints resolve through `os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")`.
 
 ### Example `/api/chat` Request, Response & Validation Error
 
@@ -140,6 +144,7 @@ Copy-pasteable request (local server on port `8000`; replace base URL with `http
 ```bash
 curl -X POST http://localhost:8000/api/chat \
   -H "Content-Type: application/json" \
+  -H "X-Session-Token: demo-session-secret-token-1234" \
   -d '{
     "session_id": "demo-session",
     "model": "gemini-3.5-flash-lite",
@@ -156,7 +161,8 @@ Sample response (`200 OK`):
   "latency": 474.0,
   "tokens": 88,
   "tool_used": "calculator -> 10+15 = 25",
-  "guardrail_triggered": false
+  "guardrail_triggered": false,
+  "model_used": "gemini-3.5-flash-lite"
 }
 ```
 
